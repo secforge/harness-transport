@@ -431,6 +431,22 @@ compare it against what it sent and separate two different claims —
 *acknowledged* and *stored intact* — which fail separately.
 
 [[queue_add_may_start_a_turn]]
+==== Without the daemon: `codex queue`
+
+A session started with `--no-daemon` has no socket, but it reads the same
+queue, a database under the Codex home, every few seconds, and starts a turn
+for a message it finds. Observed with 0.180.0: 7 to 10 seconds from queueing to
+the turn, one message per turn.
+
+[source]
+----
+codex queue --thread=<thread id> --message=<text>
+----
+
+The text can only be given as an argument, which every user of the machine can
+read while the command runs. `codexmsg.QueueFile` therefore queues the path of a
+`0600` file that holds the text.
+
 ==== Queueing may start a turn
 
 A queued message does not simply wait. `enqueue` wakes the thread if it is

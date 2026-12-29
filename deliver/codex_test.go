@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -282,5 +283,143 @@ func TestAdoptIgnoresARequestWithNoThreadID(t *testing.T) {
 	}
 	if err := c.Adopt(map[string]any{"threadId": 42}); err == nil {
 		t.Error("a malformed thread id is still an error")
+	}
+}
+
+// TestMain lets this test binary stand in for the codex program: called as
+// `codex queue` it records its arguments instead of running tests.
+func TestMain(m *testing.M) {
+	if len(os.Args) > 1 && os.Args[1] == "queue" {
+		if os.Getenv("FAKE_CODEX_FAILS") != "" {
+			fmt.Fprintln(os.Stderr, "starting\nno such thread")
+			os.Exit(1)
+		}
+		raw, _ := json.Marshal(os.Args)
+		if err := os.WriteFile(os.Getenv("FAKE_CODEX_LOG"), raw, 0o600); err != nil {
+			os.Exit(2)
+		}
+		return
+	}
+	os.Exit(m.Run())
+}
+
+// codexAlone is a backend of a session started without the shared daemon.
+func codexAlone(t *testing.T) (c *codexBackend, args func() []string, cache string) {
+	t.Helper()
+	log := filepath.Join(t.TempDir(), "log")
+	t.Setenv("FAKE_CODEX_LOG", log)
+	t.Setenv("CODEX_HOME", t.TempDir())
+	// Where os.UserCacheDir looks, on each platform.
+	home := t.TempDir()
+	for _, name := range []string{"XDG_CACHE_HOME", "HOME", "LocalAppData"} {
+		t.Setenv(name, home)
+	}
+	cache, err := os.UserCacheDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	c = &codexBackend{name: "mcp:room", executable: os.Executable}
+	if err := c.Adopt(map[string]any{"threadId": "thread-a"}); err != nil {
+		t.Fatal(err)
+	}
+	return c, func() (args []string) {
+		raw, err := os.ReadFile(log)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := json.Unmarshal(raw, &args); err != nil {
+			t.Fatal(err)
+		}
+		return args
+	}, filepath.Join(cache, "harness-transport", "codex")
+}
+
+func TestCodexDeliversWithoutADaemon(t *testing.T) {
+	c, args, dir := codexAlone(t)
+	if ok, why := c.Available(); !ok {
+		t.Fatalf("not available: %s", why)
+	}
+	if err := mkdirAll(dir); err != nil {
+		t.Fatal(err)
+	}
+	old := filepath.Join(dir, "message-old.md")
+	if err := os.WriteFile(old, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	past := time.Now().Add(-31 * 24 * time.Hour)
+	if err := os.Chtimes(old, past, past); err != nil {
+		t.Fatal(err)
+	}
+
+	r, err := c.Deliver(context.Background(), Delivery{Cursor: "c-1", Body: "a secret"})
+	if err != nil {
+		t.Fatalf("Deliver: %v", err)
+	}
+	if r.Observation != ObservedAccepted {
+		t.Errorf("Observation = %v, want accepted", r.Observation)
+	}
+	got := args()
+	if len(got) != 4 || got[0] != "codex" || got[1] != "queue" || got[2] != "--thread=thread-a" {
+		t.Fatalf("called %q", got)
+	}
+	if strings.Contains(got[3], "a secret") {
+		t.Errorf("the message is readable in the list of processes: %q", got[3])
+	}
+	intro, path, _ := strings.Cut(got[3], " @")
+	if !strings.HasPrefix(intro, "--message=Message from mcp:room, ") {
+		t.Errorf("queued %q, want it to name the sender", intro)
+	}
+	text, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(text) != "a secret\n\n[cursor: c-1]" {
+		t.Errorf("the file holds %q", text)
+	}
+	if info, _ := os.Stat(path); runtime.GOOS != "windows" && info.Mode().Perm() != 0o600 {
+		t.Errorf("others can read the file: %v", info.Mode())
+	}
+	if _, err := os.Stat(old); !os.IsNotExist(err) {
+		t.Error("a message file past its time was kept")
+	}
+}
+
+func TestCodexSaysWhyQueueingFailed(t *testing.T) {
+	c, _, dir := codexAlone(t)
+	t.Setenv("FAKE_CODEX_FAILS", "1")
+	_, err := c.Deliver(context.Background(), Delivery{Body: "x"})
+	if err == nil || !strings.Contains(err.Error(), "no such thread") {
+		t.Errorf("Deliver = %v, want what codex said", err)
+	}
+	if left, _ := os.ReadDir(dir); len(left) != 0 {
+		t.Errorf("%d message file(s) left of a message that was not queued", len(left))
+	}
+}
+
+// A daemon that died leaves its socket file behind.
+func TestCodexDeliversPastADeadDaemon(t *testing.T) {
+	c, args, _ := codexAlone(t)
+	dir := filepath.Join(os.Getenv("CODEX_HOME"), "app-server-control")
+	if err := mkdirAll(dir); err != nil {
+		t.Fatal(err)
+	}
+	ln, err := net.ListenUnix("unix", &net.UnixAddr{Name: filepath.Join(dir, "app-server-control.sock"), Net: "unix"})
+	if err != nil {
+		t.Skipf("cannot bind a unix socket here: %v", err)
+	}
+	ln.SetUnlinkOnClose(false)
+	ln.Close()
+	if _, err := c.Deliver(context.Background(), Delivery{Body: "x"}); err != nil {
+		t.Fatalf("Deliver: %v", err)
+	}
+	args()
+}
+
+func TestCodexUnreachableSaysBothReasons(t *testing.T) {
+	c, _, _ := codexAlone(t)
+	c.executable = func() (string, error) { return "", fmt.Errorf("launched by something else") }
+	ok, why := c.Available()
+	if ok || !strings.Contains(why, "no app-server daemon socket") || !strings.Contains(why, "launched by something else") {
+		t.Errorf("Available = %v, %q", ok, why)
 	}
 }

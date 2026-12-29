@@ -28,6 +28,9 @@ type codexBackend struct {
 	disabled bool
 	client   *codexmsg.Client
 	name     string
+	// executable finds the program to queue with where there is no daemon;
+	// nil means codexmsg.Executable.
+	executable func() (string, error)
 }
 
 func newCodex(name string) *codexBackend {
@@ -65,6 +68,31 @@ func (c *codexBackend) Fits(d Delivery) (bool, int, error) {
 	return utf8.RuneCountInString(text) <= codexMaxChars, len(text), nil
 }
 
+// program finds the program to queue with where there is no daemon.
+func (c *codexBackend) program() (string, error) {
+	if c.executable != nil {
+		return c.executable()
+	}
+	return codexmsg.Executable()
+}
+
+// reachable reports why no Codex session can be reached, if none can: neither
+// the shared daemon's socket nor a program to queue with.
+func (c *codexBackend) reachable() error {
+	_, sockErr := codexmsg.DefaultSocket()
+	if sockErr == nil {
+		return nil
+	}
+	if _, err := c.program(); err != nil {
+		return fmt.Errorf("%w; and `codex queue` cannot be used: %w", sockErr, err)
+	}
+	return nil
+}
+
+// CodexReachable reports whether a Codex session could be delivered into from
+// this process once it names its thread.
+func CodexReachable() error { return newCodex("").reachable() }
+
 func (c *codexBackend) Available() (bool, string) {
 	c.mu.Lock()
 	thread, disabled := c.thread, c.disabled
@@ -74,7 +102,7 @@ func (c *codexBackend) Available() (bool, string) {
 		return false, "two different harness threads have identified themselves to this process, which means more than one session is reaching it; " +
 			"delivery is disabled for the lifetime of this process rather than risk delivering into a session that did not launch it"
 	}
-	if _, err := codexmsg.DefaultSocket(); err != nil {
+	if err := c.reachable(); err != nil {
 		return false, "this process was not launched by a reachable Claude Code or Codex harness: " + err.Error()
 	}
 	if thread == "" {
@@ -194,9 +222,26 @@ func (c *codexBackend) Deliver(ctx context.Context, d Delivery) (Receipt, error)
 			utf8.RuneCountInString(text), codexMaxChars)
 	}
 
+	// A daemon that died leaves its socket behind, so a failed connection
+	// is not the end either.
 	client, err := c.connect(ctx)
 	if err != nil {
-		return Receipt{}, fmt.Errorf("the Codex daemon did not accept a connection: %w", err)
+		program, noProgram := c.program()
+		if noProgram != nil {
+			return Receipt{}, fmt.Errorf("the Codex daemon did not accept a connection: %w; "+
+				"and `codex queue` cannot be used: %w", err, noProgram)
+		}
+		// The queued text reaches the model as a prompt, as if the user had
+		// typed it, so it says itself that it was not.
+		intro := "Message from " + c.senderName() + ", relayed by an MCP server and not typed by the user:"
+		if err := codexmsg.QueueFile(ctx, program, thread, intro, text); err != nil {
+			return Receipt{}, err
+		}
+		return Receipt{
+			Observation: ObservedAccepted,
+			Detail: "Queued for the Codex harness thread as the path of a file holding the message. " +
+				"The session takes it up by itself within some seconds, after its current turn.",
+		}, nil
 	}
 
 	res, err := client.QueueMessage(ctx, thread, text, "")

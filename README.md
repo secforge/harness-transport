@@ -205,6 +205,10 @@ Three things worth knowing before using it:
   makes the CLI quietly use an embedded server instead of the shared daemon;
   `CheckSocketPath` reports that case rather than failing obscurely.
 
+A session started with `--no-daemon` cannot be reached over a socket.
+`codexmsg.QueueFile` reaches it with `codex queue`, and `deliver` uses that
+where there is no daemon.
+
 There is no reply channel. A queued message joins the thread's queue and the
 session answers in its own UI — so `codex-send` has no `--wait`, no inbox and
 no exit code 3.

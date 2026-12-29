@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+	"time"
 	"unicode/utf8"
 
 	"github.com/secforge/harness-transport/codexmsg"
@@ -48,6 +49,9 @@ func newCodex(name string) *codexBackend {
 // count against it is conservative rather than correct.
 const codexMaxChars = 1 << 20
 
+// reopenWait is how long a delivery waits for a thread that was just there.
+const reopenWait = 2 * time.Second
+
 // No conversion is needed between that limit and the byte figure
 // MaxIntactBytes returns, and the intuition that there is one runs backwards:
 // characters <= bytes, so a body inside a byte budget of N cannot exceed N
@@ -84,8 +88,8 @@ func (c *codexBackend) program() (string, error) {
 // What the harness named wins. Until it has, which after a restart would be
 // until the model happens to call a tool, a session without the daemon can be
 // asked for by what its process has open. That is looked up every time and
-// never latched: it is a reading, not the harness's word. With the daemon the
-// process that launched us serves every session, so there it says nothing.
+// never latched: it is a reading, not the harness's word. A process that may
+// serve several sessions is never read that way.
 func (c *codexBackend) target() string {
 	c.mu.Lock()
 	thread, disabled := c.thread, c.disabled
@@ -241,7 +245,12 @@ func (c *codexBackend) Deliver(ctx context.Context, d Delivery) (Receipt, error)
 	if !ok {
 		return Receipt{}, fmt.Errorf("cannot deliver: %s", reason)
 	}
+	// Codex closes and reopens its transcript while it starts, so a thread
+	// read from it can be gone for a moment.
 	thread := c.target()
+	for end := time.Now().Add(reopenWait); thread == "" && ctx.Err() == nil && time.Now().Before(end); thread = c.target() {
+		time.Sleep(reopenWait / 40)
+	}
 	if thread == "" {
 		return Receipt{}, errors.New("cannot deliver: the Codex harness thread is not known any more")
 	}

@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"slices"
 	"strings"
 	"time"
 )
@@ -58,15 +59,27 @@ func isCodex(path string) bool {
 var rollout = regexp.MustCompile(`^rollout-.+-([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})\.jsonl$`)
 
 // ParentThread returns the thread of the session that launched this process,
-// for a session without the shared daemon: such a session runs in the process
-// that launched us and holds its transcript open. It is an error if that
-// cannot be read, which includes every platform but Linux, or if more than one
-// transcript is open, as with subagents: then nothing says which is meant.
+// for a session started with --no-daemon: it runs in the process that launched
+// us and holds its transcript open.
+//
+// Everything else is an error. An app server, the shared daemon or one an
+// editor started, launches the MCP servers of all its sessions, so the one
+// transcript it has open may be another session's; only the option says that
+// there is no such server. More than one open transcript, as with subagents,
+// does not say which is meant. And only Linux lets us look.
 func ParentThread() (string, error) {
-	return threadOf(fmt.Sprintf("/proc/%d/fd", os.Getppid()))
+	return threadOf(fmt.Sprintf("/proc/%d", os.Getppid()))
 }
 
-func threadOf(fds string) (string, error) {
+func threadOf(process string) (string, error) {
+	args, err := os.ReadFile(filepath.Join(process, "cmdline"))
+	if err != nil {
+		return "", err
+	}
+	if !slices.Contains(strings.Split(string(args), "\x00"), "--no-daemon") {
+		return "", errors.New("the process that launched this one may serve several sessions")
+	}
+	fds := filepath.Join(process, "fd")
 	entries, err := os.ReadDir(fds)
 	if err != nil {
 		return "", err

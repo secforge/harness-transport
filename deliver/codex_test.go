@@ -458,3 +458,23 @@ func TestCodexDoesNotGuessAThreadBehindADaemon(t *testing.T) {
 		t.Error("a thread was guessed")
 	}
 }
+
+// Seen with 0.180.0: a starting session closes its transcript and opens it
+// again, between the question whether it can be reached and the delivery.
+func TestCodexWaitsForATranscriptBeingReopened(t *testing.T) {
+	c, args, _ := codexAlone(t)
+	c.thread = ""
+	asked := 0
+	c.parentThread = func() (string, error) {
+		if asked++; asked == 2 || asked == 3 {
+			return "", fmt.Errorf("no thread open")
+		}
+		return "thread-open", nil
+	}
+	if _, err := c.Deliver(context.Background(), Delivery{Body: "x"}); err != nil {
+		t.Fatalf("Deliver: %v", err)
+	}
+	if got := args()[2]; got != "--thread=thread-open" {
+		t.Errorf("queued for %q", got)
+	}
+}

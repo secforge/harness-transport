@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"strings"
 	"time"
@@ -51,6 +52,44 @@ func Executable() (string, error) {
 func isCodex(path string) bool {
 	name := filepath.Base(strings.TrimSuffix(path, " (deleted)"))
 	return name == "codex" || strings.HasPrefix(name, "codex-")
+}
+
+// rollout is the name of a session's transcript, which ends in its thread id.
+var rollout = regexp.MustCompile(`^rollout-.+-([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})\.jsonl$`)
+
+// ParentThread returns the thread of the session that launched this process,
+// for a session without the shared daemon: such a session runs in the process
+// that launched us and holds its transcript open. It is an error if that
+// cannot be read, which includes every platform but Linux, or if more than one
+// transcript is open, as with subagents: then nothing says which is meant.
+func ParentThread() (string, error) {
+	return threadOf(fmt.Sprintf("/proc/%d/fd", os.Getppid()))
+}
+
+func threadOf(fds string) (string, error) {
+	entries, err := os.ReadDir(fds)
+	if err != nil {
+		return "", err
+	}
+	thread := ""
+	for _, e := range entries {
+		target, err := os.Readlink(filepath.Join(fds, e.Name()))
+		if err != nil {
+			continue // closed since
+		}
+		m := rollout.FindStringSubmatch(filepath.Base(target))
+		if m == nil || m[1] == thread {
+			continue
+		}
+		if thread != "" {
+			return "", errors.New("the session that launched this process has several threads open")
+		}
+		thread = m[1]
+	}
+	if thread == "" {
+		return "", errors.New("the session that launched this process has no thread open yet")
+	}
+	return thread, nil
 }
 
 // QueueFile queues a message for a thread with `codex queue`: what stands in

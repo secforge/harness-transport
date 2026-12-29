@@ -31,6 +31,9 @@ type codexBackend struct {
 	// executable finds the program to queue with where there is no daemon;
 	// nil means codexmsg.Executable.
 	executable func() (string, error)
+	// parentThread finds the thread before the harness has named it; nil
+	// means codexmsg.ParentThread.
+	parentThread func() (string, error)
 }
 
 func newCodex(name string) *codexBackend {
@@ -76,6 +79,34 @@ func (c *codexBackend) program() (string, error) {
 	return codexmsg.Executable()
 }
 
+// target returns the thread to deliver into, or "" while it is unknown.
+//
+// What the harness named wins. Until it has, which after a restart would be
+// until the model happens to call a tool, a session without the daemon can be
+// asked for by what its process has open. That is looked up every time and
+// never latched: it is a reading, not the harness's word. With the daemon the
+// process that launched us serves every session, so there it says nothing.
+func (c *codexBackend) target() string {
+	c.mu.Lock()
+	thread, disabled := c.thread, c.disabled
+	c.mu.Unlock()
+	if thread != "" || disabled {
+		return thread
+	}
+	if _, err := codexmsg.DefaultSocket(); err == nil {
+		return ""
+	}
+	if _, err := c.program(); err != nil {
+		return ""
+	}
+	find := c.parentThread
+	if find == nil {
+		find = codexmsg.ParentThread
+	}
+	thread, _ = find()
+	return thread
+}
+
 // reachable reports why no Codex session can be reached, if none can: neither
 // the shared daemon's socket nor a program to queue with.
 func (c *codexBackend) reachable() error {
@@ -95,7 +126,7 @@ func CodexReachable() error { return newCodex("").reachable() }
 
 func (c *codexBackend) Available() (bool, string) {
 	c.mu.Lock()
-	thread, disabled := c.thread, c.disabled
+	disabled := c.disabled
 	c.mu.Unlock()
 
 	if disabled {
@@ -105,7 +136,7 @@ func (c *codexBackend) Available() (bool, string) {
 	if err := c.reachable(); err != nil {
 		return false, "this process was not launched by a reachable Claude Code or Codex harness: " + err.Error()
 	}
-	if thread == "" {
+	if c.target() == "" {
 		return false, "the Codex harness has not identified its thread yet: the thread id is carried on MCP tool-call metadata, " +
 			"and no call carrying it has arrived, so there is nothing to deliver into"
 	}
@@ -210,9 +241,10 @@ func (c *codexBackend) Deliver(ctx context.Context, d Delivery) (Receipt, error)
 	if !ok {
 		return Receipt{}, fmt.Errorf("cannot deliver: %s", reason)
 	}
-	c.mu.Lock()
-	thread := c.thread
-	c.mu.Unlock()
+	thread := c.target()
+	if thread == "" {
+		return Receipt{}, errors.New("cannot deliver: the Codex harness thread is not known any more")
+	}
 
 	text := compose(d)
 	if ok, _, _ := c.Fits(d); !ok {

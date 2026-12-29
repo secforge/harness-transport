@@ -423,3 +423,38 @@ func TestCodexUnreachableSaysBothReasons(t *testing.T) {
 		t.Errorf("Available = %v, %q", ok, why)
 	}
 }
+
+// After a restart the harness names its thread only with the next tool call,
+// which may never come. Its process tells before that.
+func TestCodexFindsItsThreadBeforeAnyCall(t *testing.T) {
+	c, args, _ := codexAlone(t)
+	c.thread = ""
+	c.parentThread = func() (string, error) { return "thread-open", nil }
+	if _, err := c.Deliver(context.Background(), Delivery{Body: "x"}); err != nil {
+		t.Fatalf("Deliver: %v", err)
+	}
+	if got := args()[2]; got != "--thread=thread-open" {
+		t.Errorf("queued for %q", got)
+	}
+	// The harness's own word wins, and is no second session.
+	if err := c.Adopt(map[string]any{"threadId": "thread-named"}); err != nil {
+		t.Fatalf("Adopt: %v", err)
+	}
+	if got := c.target(); got != "thread-named" {
+		t.Errorf("target = %q, want what the harness named", got)
+	}
+	c.Adopt(map[string]any{"threadId": "thread-other"})
+	if ok, _ := c.Available(); ok || c.target() != "" {
+		t.Error("two sessions reached this process and it still delivers")
+	}
+}
+
+// A shared daemon serves every session, so its process does not say which.
+func TestCodexDoesNotGuessAThreadBehindADaemon(t *testing.T) {
+	c := codexUnder(t, startFakeDaemon(t))
+	c.executable = os.Executable
+	c.parentThread = func() (string, error) { return "thread-open", nil }
+	if ok, _ := c.Available(); ok {
+		t.Error("a thread was guessed")
+	}
+}
